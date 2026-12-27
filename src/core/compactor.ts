@@ -1,7 +1,7 @@
 import type { Api, AssistantMessage, Message, Model, Models, SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { COMPACT, compaction, IMPORT_GUIDANCE, summaryLimit, tooLong } from './prompts.ts';
-import { bytes, cut, NODE, Refused, withoutImportHeads, type Compressor } from './memory.ts';
-import { cachePayload, splitView } from './cache.ts';
+import { bytes, cut, isQuotaExhaustedError, NODE, Refused, withoutImportHeads, type Compressor } from './memory.ts';
+import { cacheRequestPayload, splitView, supportsResponsesBreakpoints, type OpenAIModelLookup } from './cache.ts';
 import { ref } from './images.ts';
 
 /** The longest line kept without asking again, unless the host sets its own (Pi's "Summary size tolerance"). */
@@ -49,7 +49,7 @@ export async function retryTransient(ask: () => Promise<AssistantMessage>, onRep
   for (let retry = 0; ; retry++) {
     const reply = await ask();
     onReply(reply);
-    if (retry >= delays.length || !retryable(reply)) return reply;
+    if (retry >= delays.length || !retryable(reply) || isQuotaExhaustedError(reply.errorMessage)) return reply;
     await sleep(delays[retry], signal);
   }
 }
@@ -69,11 +69,13 @@ export interface CompressorOptions {
   retryDelays?: readonly number[];
   /** The compactor's system prompt: COMPACT, unless the host's chat isn't one user and OptChat. */
   system?: string;
+  /** Looks up the OpenAI catalog entry for a model ID so Azure/Copilot inherit explicit-cache breakpoint capability. */
+  lookupOpenAIModel?: OpenAIModelLookup;
 }
 
 /** Builds summary lines with the model `model` resolves. The model is asked for 512 bytes. */
 export function createCompressor({ model: resolve, retryable, onUsage = () => {}, onHeaders, accepted = () => ACCEPTED_BYTES, retryDelays,
-  system = COMPACT }: CompressorOptions): Compressor {
+  system = COMPACT, lookupOpenAIModel }: CompressorOptions): Compressor {
   const gate = primeFirst();
   return async (input, signal) => {
     const { model, reasoning: thinking, stream: streamSimple } = resolve();
@@ -89,7 +91,8 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
       ...images.flatMap(({ name, image }) => [{ type: 'text' as const, text: `\n${ref(name)}` }, image])] });
     let messages: Message[] = [task()];
     const view = splitView(input.context);
-    const prefix = model.api === 'anthropic-messages' && view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined;
+    const usesBreakpoints = model.api === 'anthropic-messages' || supportsResponsesBreakpoints(model, lookupOpenAIModel);
+    const prefix = usesBreakpoints && view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined;
     const reserved = Math.max(0, input.reservedBytes ?? 0), limit = summaryLimit(reserved);
     const tries: string[] = [];
     const ask = async () => {
@@ -99,7 +102,7 @@ export function createCompressor({ model: resolve, retryable, onUsage = () => {}
           // A shared session id is the OpenAI prompt-cache key; SSE because over a websocket Codex would chain unrelated parallel calls on one cached connection.
           sessionId: 'optchat-compactor', transport: 'sse',
           reasoning: thinking, signal, cacheRetention: 'short',
-          onPayload: payload => model.api === 'anthropic-messages' ? cachePayload(payload, { end: false }) : payload,
+          onPayload: payload => cacheRequestPayload(payload, model, { end: false, lookupOpenAIModel }),
           onResponse: response => onHeaders?.(response.headers),
         });
         // The cache entry is usable once the model starts answering.

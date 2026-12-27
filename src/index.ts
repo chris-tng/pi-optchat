@@ -15,7 +15,7 @@ import { createCompressor } from './compactor.ts';
 import { applyConfig, createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
 import { MASTER, modelsHint } from './prompts.ts';
-import { cachePayload, record } from './core/cache.ts';
+import { cacheRequestPayload, record } from './core/cache.ts';
 import { saveImages } from './images.ts';
 import { asUser, atWork, buildContext, logMessage, previousExchange, refreshFraction, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { boundedMessage, refreshedRun, refreshBudget, refreshPoint } from './core/messages.ts';
@@ -122,7 +122,7 @@ export default function optchat(pi: ExtensionAPI) {
   let importRun: Promise<unknown> | undefined;
   /** The app's import requests the profile socket waits on. An import's new session closes that socket, so their replies go first. */
   const replying = new Set<Promise<void>>();
-  let unmountNavigation: (() => void) | undefined;
+  let unmountNavigation: ReturnType<typeof mountNavigation> | undefined;
   let inspectorController: AbortController | undefined;
   const shortcut = inspectorShortcut();
   const title = new TabTitle();
@@ -203,7 +203,9 @@ export default function optchat(pi: ExtensionAPI) {
     try { note = importing ? ' · importing' : pendingImport(a.dir) ? ' · import paused: /optchat import' : ''; }
     catch { note = ' · import journal invalid'; }
     const handingOff = [...a.children.history.records.values()].filter(isHandingOff).length;
-    ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${handingOff ? ` · ${handingOff} handing off` : ''}${note}`);
+    const cacheText = a.usage.sessionCacheSummary(a.session);
+    ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${handingOff ? ` · ${handingOff} handing off` : ''}${cacheText ? ` · ${cacheText}` : ''}${note}`);
+    unmountNavigation?.refresh();
   };
   const flush = () => {
     if (!active) return;
@@ -295,7 +297,7 @@ export default function optchat(pi: ExtensionAPI) {
       const config = loadConfig(dir);
       const sessionId = ctx.sessionManager.getSessionId();
       const usage = new UsageLedger(dir);
-      const account = (message: AssistantMessage) => usage.compression(message, 'compactor', sessionId);
+      const account = (message: AssistantMessage) => { usage.compression(message, 'compactor', sessionId); if (active) status(ctx); };
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
       const reports = new PendingReports(dir);
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, {
@@ -317,7 +319,7 @@ export default function optchat(pi: ExtensionAPI) {
       active = { name, session: sessionId, dir, config, memory, inbox, reports, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       syncComputer(children.computerReady, children.computerMachines);
       await restoreMain(ctx, active);
-      if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
+      if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); }, () => usage.sessionCacheSummary(sessionId));
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, {
         configure: patch => configure(ctx, patch),
@@ -627,7 +629,7 @@ export default function optchat(pi: ExtensionAPI) {
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
   });
-  pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
+  pi.on('before_provider_request', (event, ctx) => cacheRequestPayload(event.payload, ctx.model, { lookupOpenAIModel: id => ctx.modelRegistry.find('openai', id) }));
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   pi.on('session_before_compact', (_event, ctx) => {
     if (rpcWindow) return; // Its conversation isn't in memory: Pi's compaction keeps it in bounds.
@@ -645,6 +647,7 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('turn_end', (event, ctx) => {
     collectUsage(ctx);
     if (active && event.message.role === 'assistant') noteRefusal(active.dir, event.message.errorMessage);
+    status(ctx);
   });
   pi.on('agent_settled', async (_event, ctx) => {
     collectUsage(ctx);
@@ -723,6 +726,7 @@ export default function optchat(pi: ExtensionAPI) {
     const a = required();
     for (const role of ['compactor', 'subagent', 'computer'] as const) if (patch[role]) checkModel(ctx, role, patch[role]);
     applyConfig(a.dir, a.config, patch);
+    if (patch.compactor) a.memory.retryNow();
     if ('computerUse' in patch || 'computerLocal' in patch) a.children.refreshComputer();
     else if ('computer' in patch || 'computerPermissionMode' in patch) a.children.remote?.refreshComputers();
   };
@@ -761,7 +765,10 @@ export default function optchat(pi: ExtensionAPI) {
     const a = required();
     if (ctx.mode !== 'tui') throw new Error('Choosing a model requires interactive Pi or optchat-app.');
     const choice = await showModelPicker(ctx, role, settingsOptions(ctx, a));
-    if (choice) ctx.ui.notify(`${role}: ${choice.provider}/${choice.model} (${choice.thinking}); applies to new calls.`, 'info');
+    if (choice) {
+      if (role === 'compactor') a.memory.retryNow();
+      ctx.ui.notify(`${role}: ${choice.provider}/${choice.model} (${choice.thinking}); applies to new calls.`, 'info');
+    }
   };
   const inspect = async (ctx: ExtensionContext, page: InspectorPage) => {
     if (inspectorController) return;

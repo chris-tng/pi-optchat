@@ -1,9 +1,26 @@
+import type { Api, Model } from '@earendil-works/pi-ai';
 import { isView } from './memory.ts';
 import { viewEnd } from './messages.ts';
 import { AT_WORK } from './prompts.ts';
 
 export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Looks up the canonical OpenAI catalog entry for a model ID so Azure/Copilot inherit explicit-cache capability. */
+export type OpenAIModelLookup = (modelId: string) => Model<Api> | undefined;
+
+const explicitCacheCompat = (model: Model<Api> | undefined) =>
+  model?.compat && 'supportsExplicitPromptCacheMode' in model.compat ? model.compat.supportsExplicitPromptCacheMode === true : undefined;
+
+/** OpenAI Responses and Azure Responses GPT-5.6+/6.x models require explicit `prompt_cache_breakpoint` marks on the `<chat>`
+ * view to reuse it across turns and across compactor calls. ChatGPT-auth `openai-codex-responses` is excluded unless its
+ * own compat explicitly enables it, since ChatGPT Codex rejects `prompt_cache_breakpoint` with HTTP 400. */
+export function supportsResponsesBreakpoints(model: Model<Api> | undefined, lookupOpenAIModel?: OpenAIModelLookup): boolean {
+  if (!model) return false;
+  if (model.api === 'openai-codex-responses') return explicitCacheCompat(model) === true;
+  if (model.api !== 'openai-responses' && model.api !== 'azure-openai-responses') return false;
+  return explicitCacheCompat(model) ?? explicitCacheCompat(lookupOpenAIModel?.(model.id)) ?? false;
 }
 
 /** The view in blocks of 4 lines counted from its start (recipe §3.3), byte for byte. While the view only grows at its end,
@@ -22,6 +39,34 @@ export function splitView(text: string) {
  * 60 blocks (240 lines). With the end of the request, that is Anthropic's limit of 4 marks (LIMIT). When the end and the system
  * prompt both take a mark, the view gives up the one 40 blocks back, which leaves 40 blocks (160 lines). */
 const MARKS = [0, 20, 40], LIMIT = 4;
+/** OpenAI/Azure Responses explicit breakpoints do not look back across unmarked blocks; a hit requires an exact matching
+ * marked block index. Placing two staggered grid anchors `{ (q-1)*S, q*S }` guarantees 100% cache reuse for any growth
+ * up to `S` blocks (4*S lines), even when crossing a bucket boundary. */
+function responsesViewMarks(lastWhole: number, explicitOnly: boolean): Set<number> {
+  if (lastWhole < 0) return new Set();
+  const candidates: number[] = [];
+  if (explicitOnly) {
+    // Compactor (up to 4 slots, 16–32 KB view ~8–16 blocks): exact tip + tip-1 for 4-line ticks, plus staggered 4-block (16-line) grid.
+    const q4 = Math.floor(lastWhole / 4);
+    candidates.push(lastWhole, lastWhole - 1, q4 * 4, (q4 - 1) * 4);
+  } else if (lastWhole >= 16) {
+    // Main / subagents (3 view slots, 1 reserved for implicit end-of-turn): staggered 16-block (64-line) grid + 4-block fine anchor (or tip).
+    const q16 = Math.floor(lastWhole / 16), q4 = Math.floor(lastWhole / 4);
+    const fine = q4 * 4 === q16 * 16 ? lastWhole : q4 * 4;
+    candidates.push(q16 * 16, (q16 - 1) * 16, fine);
+  } else {
+    // Small initial main view (<64 lines): staggered 4-block (16-line) grid + tip.
+    const q4 = Math.floor(lastWhole / 4);
+    candidates.push(q4 * 4, (q4 - 1) * 4, lastWhole);
+  }
+  const limit = LIMIT - (explicitOnly ? 0 : 1);
+  const marks = new Set<number>();
+  for (const idx of candidates) {
+    if (idx >= 0 && idx <= lastWhole) marks.add(idx);
+    if (marks.size >= limit) break;
+  }
+  return marks;
+}
 
 export interface CacheOptions {
   /** `false` leaves the end of the request unmarked: a compaction's task is never sent again, so marking it would only write
@@ -35,6 +80,70 @@ export interface CacheOptions {
    * text. A last block that does not start with the string is marked at its end. Off by default, because with the end's mark it
    * takes one of the view's (see MARKS). */
   system?: boolean | string;
+}
+
+export interface ResponsesCacheOptions {
+  /** When `true` (compactor), sets `prompt_cache_options: { mode: 'explicit' }` so only the marked view blocks are cached
+   * and the ephemeral compaction task avoids a 1.25× cacheWrite charge. When `false` (main / subagents), omits
+   * `prompt_cache_options` so Responses keeps automatic end-of-turn tool-loop caching while still honoring the view breakpoints. */
+  explicitOnly?: boolean;
+}
+
+export interface RequestCacheOptions extends CacheOptions {
+  lookupOpenAIModel?: OpenAIModelLookup;
+}
+
+/** OpenAI Responses / Azure Responses: splits the `<chat>` view into 4-line blocks and places up to 3 explicit breakpoints
+ * (`MARKS` back from the last whole block), keeping one slot in the 4-breakpoint budget for implicit end-of-turn caching. */
+export function cacheResponsesPayload(payload: unknown, { explicitOnly = false }: ResponsesCacheOptions = {}): unknown {
+  if (!record(payload) || payload.previous_response_id != null || !Array.isArray(payload.input)) return payload;
+  const input = payload.input;
+  const view = new Set<unknown>();
+  let markedCount = 0;
+  for (const item of input) {
+    if (!record(item) || item.role !== 'user') continue;
+    if (typeof item.content === 'string') {
+      if (!isView(item.content)) continue;
+      item.content = [{ type: 'input_text', text: item.content }];
+    }
+    if (!Array.isArray(item.content)) continue;
+    const at = item.content.findIndex((part: unknown) => record(part) && part.type === 'input_text' && typeof part.text === 'string' && isView(part.text));
+    if (at < 0) continue;
+    const text: string = item.content[at].text, end = viewEnd(text) ?? text.length;
+    const pieces = splitView(text.slice(0, end));
+    const marked = responsesViewMarks(pieces.length - 2, explicitOnly);
+    const blocks = pieces.map((piece, j) => {
+      if (marked.has(j)) {
+        markedCount++;
+        return { type: 'input_text', text: piece, prompt_cache_breakpoint: { mode: 'explicit' } };
+      }
+      return { type: 'input_text', text: piece };
+    });
+    item.content.splice(at, 1, ...blocks, ...(end < text.length ? [{ type: 'input_text', text: text.slice(end) }] : []));
+    for (const block of blocks) view.add(block);
+    break;
+  }
+  if (!view.size) return payload;
+  // Clear any stale breakpoints on non-view input parts so retries never exceed the 4-breakpoint cap.
+  for (const item of input) {
+    if (!record(item)) continue;
+    if (Array.isArray(item.content)) {
+      for (const part of item.content) if (record(part) && !view.has(part)) delete part.prompt_cache_breakpoint;
+    }
+  }
+  if (explicitOnly && markedCount > 0) {
+    const existing = record(payload.prompt_cache_options) ? payload.prompt_cache_options : undefined;
+    payload.prompt_cache_options = existing ? { ...existing, mode: 'explicit' } : { mode: 'explicit' };
+  }
+  return payload;
+}
+
+/** Applies the model's wire-level prompt-cache breakpoints (`anthropic-messages` or explicit-cache Responses APIs). */
+export function cacheRequestPayload(payload: unknown, model: Model<Api> | undefined, { lookupOpenAIModel, ...options }: RequestCacheOptions = {}): unknown {
+  if (!model) return payload;
+  if (model.api === 'anthropic-messages') return cachePayload(payload, options);
+  if (supportsResponsesBreakpoints(model, lookupOpenAIModel)) return cacheResponsesPayload(payload, { explicitOnly: options.end === false });
+  return payload;
 }
 
 /** The status line's own message, in Pi's context and in Anthropic's payload alike. */

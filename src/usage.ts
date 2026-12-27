@@ -3,8 +3,11 @@ import { appendFileSync, closeSync, openSync, readSync } from 'node:fs';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { parseSessionEntries, type FileEntry, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import { appendJson } from './store.ts';
-import { loadUsage, selectUsage, usageFile, usageWarnings, validEntry, type UsageEntry, type UsageRange } from './usage-record.ts';
-export { cacheShare, emptyUsage, ranges, summarizeUsage, type UsageEntry, type UsageRange, type UsageRole } from './usage-record.ts';
+import { formatCacheSummary, loadUsage, selectUsage, usageFile, usageWarnings, validEntry, type RoleCacheStats, type UsageEntry, type UsageRange, type UsageRole } from './usage-record.ts';
+export { cacheShare, emptyUsage, formatCacheSummary, ranges, roleCacheStats, summarizeUsage, type RoleCacheStats, type UsageEntry, type UsageRange, type UsageRole } from './usage-record.ts';
+
+interface RoleCacheSample { sent: number; read: number }
+const CACHE_WINDOW = 20;
 
 /** One profile's ledger. Stable message IDs make resume/backfill idempotent. */
 export class UsageLedger {
@@ -12,6 +15,7 @@ export class UsageLedger {
   private invalid: number;
   private readonly ids: Set<string>;
   private readonly cursors = new Map<string, number>();
+  private readonly sessionCache = new Map<string, Partial<Record<UsageRole, RoleCacheSample[]>>>();
   private readonly file: string;
   constructor(directory: string) {
     this.file = usageFile(directory);
@@ -20,11 +24,39 @@ export class UsageLedger {
     if (torn) appendFileSync(this.file, '\n');
   }
   get warnings() { return usageWarnings(this.invalid); }
+  private trackCache(entry: UsageEntry) {
+    if (!entry.session) return;
+    const bucket = this.sessionCache.get(entry.session);
+    if (!bucket) return;
+    const s = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
+    if (s <= 0) return;
+    const ring = bucket[entry.role] ?? (bucket[entry.role] = []);
+    ring.push({ sent: s, read: entry.usage.cacheRead });
+    if (ring.length > CACHE_WINDOW) ring.shift();
+  }
+  /** O(1) rolling recent cache stats (last 20 non-zero calls per role in this session, seeded once then updated in `add()`). */
+  sessionCacheSummary(session: string): string {
+    let bucket = this.sessionCache.get(session);
+    if (!bucket) {
+      bucket = {};
+      this.sessionCache.set(session, bucket);
+      for (const entry of this.entries) if (entry.session === session) this.trackCache(entry);
+    }
+    const toStats = (ring?: RoleCacheSample[]): RoleCacheStats | undefined => {
+      if (!ring?.length) return undefined;
+      let sent = 0, read = 0;
+      for (const sample of ring) { sent += sample.sent; read += sample.read; }
+      const last = ring[ring.length - 1];
+      return { calls: ring.length, recentPct: Math.round(100 * read / sent), lastPct: Math.round(100 * last.read / last.sent) };
+    };
+    return formatCacheSummary(toStats(bucket.main), toStats(bucket.compactor));
+  }
   add(entry: UsageEntry) {
     if (!validEntry(entry)) { this.invalid++; return; }
     if (entry.id && this.ids.has(entry.id)) return;
     appendJson(this.file, entry);
     this.entries.push(entry); if (entry.id) this.ids.add(entry.id);
+    this.trackCache(entry);
   }
   compression(message: AssistantMessage, role: 'compactor' | 'import', session: string) {
     this.add({ id: randomUUID(), date: new Date().toISOString(), role, session, provider: message.provider, model: message.model, usage: message.usage });

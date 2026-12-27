@@ -37,6 +37,26 @@ export function cacheShare(usage: UsageTotals) {
   const sent = usage.input + usage.cacheRead + usage.cacheWrite;
   return sent ? Math.round(100 * usage.cacheRead / sent) : 0;
 }
+export interface RoleCacheStats { calls: number; recentPct: number; lastPct: number }
+/** Cumulative and most-recent prompt-cache hit percentage for one role over non-zero-input entries. */
+export function roleCacheStats(entries: readonly UsageEntry[], role: UsageRole): RoleCacheStats | undefined {
+  let calls = 0, sent = 0, read = 0, lastSent = 0, lastRead = 0;
+  for (const entry of entries) {
+    if (entry.role !== role) continue;
+    const u = entry.usage, s = u.input + u.cacheRead + u.cacheWrite;
+    if (s <= 0) continue;
+    calls++; sent += s; read += u.cacheRead; lastSent = s; lastRead = u.cacheRead;
+  }
+  if (!calls) return undefined;
+  return { calls, recentPct: Math.round(100 * read / sent), lastPct: Math.round(100 * lastRead / lastSent) };
+}
+/** Compact status-bar / inspector summary of main and compactor cache hit rates, e.g. `cache main 94% (last 96%) · comp 82% (last 95%)`. */
+export function formatCacheSummary(main?: RoleCacheStats, compactor?: RoleCacheStats): string {
+  const parts: string[] = [];
+  if (main) parts.push(`main ${main.recentPct}% (last ${main.lastPct}%)`);
+  if (compactor) parts.push(`comp ${compactor.recentPct}% (last ${compactor.lastPct}%)`);
+  return parts.length ? `cache ${parts.join(' · ')}` : '';
+}
 export const usageFile = (directory: string) => join(directory, 'usage.jsonl');
 
 /** The ledger's records as they are on disk, each id once, and how many lines can't be read. Text after the last line feed is

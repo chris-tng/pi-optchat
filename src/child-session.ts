@@ -4,7 +4,7 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import * as sdk from '@earendil-works/pi-coding-agent';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { Type, type Static } from 'typebox';
-import { cachePayload } from './core/cache.ts';
+import { cacheRequestPayload } from './core/cache.ts';
 import { VIEW, isView } from './core/memory.ts';
 import { splitChildTask } from './core/messages.ts';
 import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
@@ -131,7 +131,7 @@ export async function startChild(o: ChildContext, options: {
       if (provider) pi.registerProvider(model.provider, provider);
       const instructions = options.setup(pi);
       if (!connected) childView(pi, sessionManager, o.memory, o.now);
-      pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
+      pi.on('before_provider_request', (event, ctx) => cacheRequestPayload(event.payload, ctx.model, { lookupOpenAIModel: id => ctx.modelRegistry.find('openai', id) }));
       pi.on('after_provider_response', event => { if (o.limits) noteLimits(o.limits, event.headers); });
       // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
       // Skip `source: 'extension'` (requeued steers, interrupt continuations, child reports, handoffs), which are already prepared.

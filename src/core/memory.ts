@@ -46,6 +46,10 @@ export type Compressor = (input: Compression, signal: AbortSignal) => Promise<st
 /** A compressor throws this when the model itself gives no line for an input (a refusal, 5 cut-off or empty replies):
  * asked again it fails alike, so the node keeps the start of its source instead of being retried forever (#193). */
 export class Refused extends Error {}
+/** Hard quota / subscription-window exhaustion errors won't recover within 1–2s (unlike short per-minute 429s). */
+export const isQuotaExhaustedError = (message: string | undefined) =>
+  typeof message === 'string' && /usage limit|insufficient_quota|quota.*exceeded|exceeded.*quota/i.test(message);
+
 const key = ({ l, i }: Part) => l * 2 ** 40 + i;
 const UNBUILT = '(not summarized yet: zoom it)';
 const CLIPPED = '(not summarized: zoom it)';
@@ -153,6 +157,7 @@ export class Memory {
   private readonly controller = new AbortController();
   private readonly busy = new Map<number, Promise<void>>();
   private readonly retryAt = new Map<number, number>();
+  private readonly retryCounts = new Map<number, number>();
   private readonly reported = new Set<number>();
   /** Messages without their node, and merges whose halves are built, oldest first, so the scheduler never scans the tree for work (recipe §4). */
   private readonly unbuilt = new Set<number>();
@@ -343,6 +348,23 @@ export class Memory {
     this.scheduled = true;
     queueMicrotask(() => { this.scheduled = false; this.pump(); });
   }
+  private retryDelay(id: number, message: string) {
+    const attempt = this.retryCounts.get(id) ?? 0;
+    this.retryCounts.set(id, attempt + 1);
+    const capMs = this.retryMs >= 1000 ? Math.max(this.retryMs * 32, 300_000) : this.retryMs * 16;
+    let delay = Math.min(capMs, this.retryMs * 2 ** Math.min(attempt, 5));
+    if (this.retryMs >= 1000 && isQuotaExhaustedError(message)) {
+      delay = Math.min(Math.max(delay, 60_000), 600_000);
+    }
+    return delay;
+  }
+  /** Clears pending retry backoff and retries stalled nodes immediately (e.g. after switching the compactor model). */
+  retryNow() {
+    if (this.stopped) return;
+    this.retryAt.clear(); this.retryCounts.clear();
+    if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = undefined; }
+    this.schedule();
+  }
   private pump() {
     if (this.stopped) return;
     // One clock reading: skipping a part and arming its retry timer must agree on what is due.
@@ -354,8 +376,9 @@ export class Memory {
         if (this.stopped) return;
         this.lastError = error instanceof Error ? error.message : String(error);
         if (!this.reported.has(id)) { this.reported.add(id); this.warn(`Compactor ${start(part)}+${2 ** part.l}: ${this.lastError}`); }
-        this.retryAt.set(id, Date.now() + this.retryMs);
-        if (!this.retryTimer) this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.schedule(); }, this.retryMs);
+        const delay = this.retryDelay(id, this.lastError);
+        this.retryAt.set(id, Date.now() + delay);
+        if (!this.retryTimer) this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.schedule(); }, delay);
       // Schedule before telling waiters, so a turn never mistakes the gap before the next pump for a stall.
       }).finally(() => { this.busy.delete(id); this.schedule(); this.emit(); });
       this.busy.set(id, promise);
@@ -428,7 +451,7 @@ export class Memory {
     // A failed node write fails the build, which is retried.
     const written = this.enqueue(this.keeping(this.unsaved.summaries, key(part), text, () => this.store.appendNode(node)), error => { throw error; });
     if (written) await written;
-    this.tree.set(key(part), { ...part, size: node.size }); this.retryAt.delete(key(part)); this.merges.delete(key(part)); this.queueParent(part);
+    this.tree.set(key(part), { ...part, size: node.size }); this.retryAt.delete(key(part)); this.retryCounts.delete(key(part)); this.merges.delete(key(part)); this.queueParent(part);
     if (!part.l) { this.unbuilt.delete(part.i); this.chat.built(part.i); this.compaction.built(part.i); }
     if (!this.retryAt.size) this.lastError = undefined;
     if (this.fit()) this.save();
